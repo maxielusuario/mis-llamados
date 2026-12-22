@@ -1,15 +1,36 @@
-import html, json, os, re, unicodedata, urllib.parse, urllib.request, smtplib
+import html, json, os, re, unicodedata, urllib.parse, urllib.request, smtplib, time
 from email.message import EmailMessage
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-FEED = "https://www.uruguayconcursa.gub.uy/Portal/servlet/com.si.recsel.arssllamados?,ABIERTO"
+API = "https://www.uruguayconcursa.gub.uy/api-backend/llamados/find"
+WEB = "https://www.uruguayconcursa.gub.uy/search?status=Abierto&announcementYear="
+DEPTOS = ["Artigas", "Canelones", "Cerro Largo", "Colonia", "Durazno", "Flores", "Florida",
+    "Lavalleja", "Maldonado", "Montevideo", "Paysandú", "Río Negro", "Rivera", "Rocha", "Salto",
+    "San José", "Soriano", "Tacuarembó", "Treinta y Tres"]
 
-def bajar(url):
-    pedido = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(pedido, timeout=40) as r:
-        return r.read()
+def bajar(anio, pagina_n):
+    filtros = {"PaginaActual": pagina_n, "CntPorPagina": 10, "ListaLlaEstWeb": ["Abierto"], "Anio": anio}
+    pedido = urllib.request.Request(API, data=json.dumps({"llamadosFiltros": filtros}).encode(),
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json",
+                 "Content-Type": "application/json", "Referer": WEB + str(anio)})
+    with urllib.request.urlopen(pedido, timeout=60) as r:
+        return json.load(r)
+
+def llamados():
+    hoy = datetime.now(timezone(timedelta(hours=-3))).date()
+    todos = {}
+    for anio in (hoy.year, hoy.year - 1):
+        n, paginas = 1, 1
+        while n <= paginas:
+            datos = bajar(anio, n)
+            paginas = int(datos["cntPaginas"])
+            for x in datos["ListaLlamados"]:
+                if not x["LlaFchCieIns"] or x["LlaFchCieIns"] >= hoy.isoformat():
+                    todos[x["LlaId"]] = x
+            n += 1
+            time.sleep(1)
+    return list(todos.values())
 
 def normal(t):
     t = unicodedata.normalize("NFD", t.lower())
@@ -22,19 +43,11 @@ def evaluar(texto, p):
     t = normal(texto)
     if any(contiene(t, x) for x in p["excluir_si_pide"]):
         return 0, []
-    if p["departamentos"] and not any(contiene(t, d) for d in p["departamentos"]):
+    nombrados = [d for d in DEPTOS if contiene(t, d)]
+    if p["departamentos"] and nombrados and not any(contiene(t, d) for d in p["departamentos"]):
         return 0, []
     hallado = [k for k in p["palabras_clave"] if contiene(t, k)]
     return sum(p["palabras_clave"][k] for k in hallado), hallado
-
-def detalle(url):
-    try:
-        crudo = bajar(url).decode("utf-8", "replace")
-        crudo = re.sub(r"(?s)<(script|style|select).*?</\1>", " ", crudo)
-        return html.unescape(re.sub(r"<[^>]+>", " ", crudo))
-    except Exception as e:
-        print("No pude leer", url, e)
-        return ""
 
 def pagina(lista, total, resumen=""):
     ahora = datetime.now(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
@@ -77,16 +90,17 @@ def avisar(texto):
 
 def main():
     p = json.loads(Path("perfil.json").read_text(encoding="utf-8"))
-    items = ET.fromstring(bajar(FEED)).findall(".//item")
+    items = llamados()
     if not items:
-        raise SystemExit("El RSS vino vacío: no actualizo nada")
+        raise SystemExit("No llegaron llamados: no actualizo nada")
     archivo = Path("vistos.json")
     vistos = set(json.loads(archivo.read_text())) if archivo.exists() else set()
     lista = []
     for i in items:
-        titulo, link = i.findtext("title", "").strip(), i.findtext("link", "").strip()
-        texto = f'{titulo} {i.findtext("description", "")} {detalle(link)}'
-        puntos, hallado = evaluar(texto, p)
+        campos = ["LlaTit", "Inciso", "UnidadEjecutora", "LlaLugDes", "TipTarDsc"]
+        puntos, hallado = evaluar(" ".join(i.get(c) or "" for c in campos), p)
+        link = f'{WEB}{i["LlaFchApeIns"][:4]}#{i["LlaId"]}'
+        titulo = f'{i["LlaTit"]} (N.º {i["LlaNum"]}, {i["Inciso"]}, cierra {i["LlaFchCieIns"]})'
         if puntos >= p["puntaje_minimo"]:
             lista.append(dict(titulo=titulo, link=link, puntos=puntos, hallado=hallado, nuevo=link not in vistos))
     lista.sort(key=lambda x: (not x["nuevo"], -x["puntos"]))
