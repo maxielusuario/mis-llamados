@@ -24,6 +24,9 @@ def llamados():
         n, paginas = 1, 1
         while n <= paginas:
             datos = bajar(anio, n)
+            if "ListaLlamados" not in datos:
+                print("Sin lista para", anio, "página", n, "respuesta:", str(datos)[:500])
+                break
             paginas = int(datos["cntPaginas"])
             for x in datos["ListaLlamados"]:
                 if not x["LlaFchCieIns"] or x["LlaFchCieIns"] >= hoy.isoformat():
